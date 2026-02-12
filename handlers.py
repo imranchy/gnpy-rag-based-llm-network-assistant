@@ -170,6 +170,7 @@ _INTENTS = {
     "ILA_MIN_ROUTE",
     "ILA_THRESH_PATHS",
     "LINK_BUDGET",
+    "ZR_FEASIBILITY"
 }
 
 def _llm_disabled() -> bool:
@@ -255,6 +256,8 @@ def _query_flags(q: str) -> Dict[str, bool]:
         "ila_thresh": bool(re.search(r"\b(?:ilas|ila)\s*(?:>=|≥)\s*\d+\b", ql_norm)),
 
         "distance_labels": bool(re.search(r"\b(label each link|label each edge|with distances)\b", ql_norm)),
+        
+        "zr_feas": bool(re.search(r"\b(400\s*zr|400zr|zr\+?)\b", ql_norm)) 
     }
 
 
@@ -1115,6 +1118,270 @@ def _answer_equipment(query: str) -> Tuple[Dict[str, Any], Any, pd.DataFrame, pd
         return out, None, df, pd.DataFrame()
 
     return {"result": {"value": "EQUIPMENT_READY"}}, None, pd.DataFrame(), pd.DataFrame()
+
+
+# ------------------------------ RAG helpers (lazy load) ------------------------------
+
+_RAG_CACHE: Dict[str, Any] = {"loaded": False}
+
+def _rag_load() -> None:
+    """Lazy-load FAISS + metadata + embedding model if rag_index exists."""
+    if _RAG_CACHE.get("loaded"):
+        return
+
+    rag_dir = os.path.join(BASE_DIR, "rag_index")
+    faiss_path = os.path.join(rag_dir, "index.faiss")
+    meta_path = os.path.join(rag_dir, "chunks_meta.jsonl")
+
+    _RAG_CACHE["available"] = bool(os.path.exists(faiss_path) and os.path.exists(meta_path))
+    _RAG_CACHE["faiss_path"] = faiss_path
+    _RAG_CACHE["meta_path"] = meta_path
+    _RAG_CACHE["rag_dir"] = rag_dir
+
+    if not _RAG_CACHE["available"]:
+        _RAG_CACHE["loaded"] = True
+        return
+
+    try:
+        import faiss  # type: ignore
+        import numpy as np  # type: ignore
+        from sentence_transformers import SentenceTransformer  # type: ignore
+
+        # load FAISS
+        index = faiss.read_index(faiss_path)
+
+        # load metadata
+        meta = []
+        with open(meta_path, "r", encoding="utf-8") as f:
+            for line in f:
+                meta.append(json.loads(line))
+
+        # load embedding model (same one you used in rag_build_index.py)
+        model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+        _RAG_CACHE.update({
+            "faiss": faiss,
+            "np": np,
+            "index": index,
+            "meta": meta,
+            "model": model,
+        })
+    except Exception as e:
+        _RAG_CACHE["available"] = False
+        _RAG_CACHE["error"] = str(e)
+
+    _RAG_CACHE["loaded"] = True
+
+
+def _rag_search(question: str, k: int = 5) -> List[Dict[str, Any]]:
+    """
+    Return top-k RAG matches:
+      [{score, source_file, page, text}, ...]
+    """
+    _rag_load()
+    if not _RAG_CACHE.get("available"):
+        return []
+
+    faiss = _RAG_CACHE["faiss"]
+    np = _RAG_CACHE["np"]
+    index = _RAG_CACHE["index"]
+    meta = _RAG_CACHE["meta"]
+    model = _RAG_CACHE["model"]
+
+    q_emb = model.encode([question])
+    q_emb = np.asarray(q_emb, dtype=np.float32)
+    faiss.normalize_L2(q_emb)
+
+    scores, idxs = index.search(q_emb, k)
+
+    out: List[Dict[str, Any]] = []
+    for score, idx in zip(scores[0], idxs[0]):
+        if int(idx) < 0 or int(idx) >= len(meta):
+            continue
+        row = meta[int(idx)]
+        out.append({
+            "score": float(score),
+            "source_file": row.get("source_file"),
+            "page": row.get("page"),
+            "text": row.get("text", ""),
+        })
+    return out
+
+
+def _extract_osnr_requirement_from_rag(matches: List[Dict[str, Any]]) -> Tuple[Optional[float], List[Dict[str, Any]]]:
+    """
+    Heuristic: look for OSNR-ish dB values in retrieved snippets.
+    We keep only plausible OSNR requirement values and pick a conservative number.
+
+    Returns: (required_osnr_db or None, evidence list)
+    """
+    vals: List[float] = []
+    evidence: List[Dict[str, Any]] = []
+
+    # Look for patterns like "OSNR ... 18 dB" or "required OSNR 21.5 dB"
+    rx_db = re.compile(r"(?i)\b(\d{1,2}(?:\.\d+)?)\s*dB\b")
+    rx_osnr = re.compile(r"(?i)\bosnr\b")
+
+    for m in matches:
+        txt = m.get("text", "") or ""
+        if not txt:
+            continue
+        if not rx_osnr.search(txt):
+            continue
+
+        # collect all dB numbers in snippets mentioning OSNR
+        for g in rx_db.findall(txt):
+            try:
+                v = float(g)
+            except Exception:
+                continue
+            # plausible OSNR requirement range
+            if 5.0 <= v <= 40.0:
+                vals.append(v)
+
+        # store trimmed evidence (don’t dump huge text)
+        evidence.append({
+            "score": m.get("score"),
+            "source_file": m.get("source_file"),
+            "page": m.get("page"),
+            "snippet": (txt[:450].replace("\n", " ") + ("..." if len(txt) > 450 else "")),
+        })
+
+    if not vals:
+        return None, evidence
+
+    # Conservative choice: take the MAX seen requirement-like number
+    req = max(vals)
+    return req, evidence
+
+
+def _parse_margin_db(q: str, default_margin_db: float = 3.0) -> float:
+    """
+    Extract margin from query like:
+      "with 3 dB margin", "margin 2db", "keep 1.5 dB headroom"
+    """
+    ql = (q or "").lower()
+    m = re.search(r"(?i)\b(?:margin|headroom)\s*(?:of)?\s*(\d+(?:\.\d+)?)\s*d?b\b", ql)
+    if m:
+        try:
+            return float(m.group(1))
+        except Exception:
+            pass
+    return float(default_margin_db)
+
+
+# ------------------------------ 400ZR feasibility handler ------------------------------
+
+def _answer_400zr_feasibility(query: str, flags: Dict[str, Any]) -> Tuple[Dict[str, Any], Any, pd.DataFrame, pd.DataFrame]:
+    """
+    Deterministic 400ZR feasibility:
+    1) Resolve endpoints
+    2) Compute shortest path and OSNR via GNPy adapter
+    3) Use RAG to estimate required OSNR (if available)
+    4) Decide feasible based on margin rule
+    """
+    global _TOPO_READY
+    if not _TOPO_READY:
+        _reset_state()
+
+    # 1) endpoints
+    src, dst = extract_src_dst(query)
+    if not src or not dst:
+        return (
+            {"result": {"error": "MISSING_ENDPOINTS", "message": "Please specify src and dst cities."}},
+            None,
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+    # 2) resolve node names against graph (YOUR resolve_nodes returns only 2 values)
+    src_r, dst_r = resolve_nodes(net.G, src, dst)
+    notes = []
+    if not src_r or not dst_r:
+        return (
+            {"result": {"error": "UNKNOWN_NODES", "message": f"Could not resolve nodes: {src}, {dst}"}},
+            None,
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+    # 3) compute shortest path
+    try:
+        path_nodes = nx.dijkstra_path(net.G, src_r, dst_r, weight="weight")
+    except Exception as e:
+        return (
+            {"result": {"error": "NO_PATH", "message": str(e)}},
+            None,
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+    # 4) OSNR via GNPy
+    osnr_db, details = compute_osnr_db_for_path(net.G, path_nodes)
+
+    if osnr_db is None:
+        return (
+            {
+                "result": {
+                    "error": "OSNR_FAILED",
+                    "message": "Could not compute OSNR with GNPy.",
+                    "details": details,
+                    "path": path_nodes,
+                }
+            },
+            None,
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+    # 5) user margin (default 3 dB)
+    margin_db = _parse_margin_db(query, default_margin_db=3.0)
+
+    # 6) RAG: try to find required OSNR for 400ZR
+    rag_matches = _rag_search("400ZR required OSNR dB", k=5)
+    req_osnr_db, evidence = _extract_osnr_requirement_from_rag(rag_matches)
+
+    assumed_req_osnr_db = 20.0  # fallback if RAG doesn't find anything
+    used_req_osnr_db = req_osnr_db if req_osnr_db is not None else assumed_req_osnr_db
+    req_source = "rag" if req_osnr_db is not None else "assumption_default"
+
+    # 7) feasibility rule: osnr >= required + margin
+    osnr_margin_db = float(osnr_db) - float(used_req_osnr_db) - float(margin_db)
+    feasible = osnr_margin_db >= 0.0
+
+    # 8) DataFrames for UI
+    node_df = pd.DataFrame({"node": path_nodes})
+
+    # _path_edges exists in your handlers.py; use it if present, otherwise build links inline
+    try:
+        link_df = pd.DataFrame(_path_edges(net.G, path_nodes))
+    except Exception:
+        rows = []
+        for a, b in zip(path_nodes[:-1], path_nodes[1:]):
+            d = net.G.get_edge_data(a, b) or {}
+            rows.append({"src": a, "dst": b, "distance_km": d.get("distance_km"), "weight": d.get("weight")})
+        link_df = pd.DataFrame(rows)
+
+    result = {
+        "intent": "ZR_FEASIBILITY",
+        "result": {
+            "src": src_r,
+            "dst": dst_r,
+            "path": path_nodes,
+            "osnr_db": float(osnr_db),
+            "required_osnr_db": float(used_req_osnr_db),
+            "required_osnr_source": req_source,
+            "design_margin_db": float(margin_db),
+            "osnr_margin_db": float(osnr_margin_db),
+            "feasible": bool(feasible),
+            "notes": notes,
+            "gnpy_details": details,
+            "rag_evidence": (evidence[:5] if isinstance(evidence, list) else []),
+        },
+    }
+
+    fig = None
+    return result, fig, node_df, link_df
 
 
 
